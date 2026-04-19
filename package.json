@@ -1,27 +1,52 @@
 {
-	"name": "@zibot/zitts",
-	"version": "0.0.3",
-	"description": "AA simple package to convert text to speech using Google Translate and return a list of audio file URLs.",
-	"main": "index.js",
+	"name": "@ziplayer/tts",
+	"version": "0.0.1",
+	"description": "Convert text to speech via Google Translate TTS (URLs) and Microsoft Edge TTS (audio buffer). Written in TypeScript.",
+	"type": "module",
+	"main": "./dist/index.js",
+	"types": "./dist/index.d.ts",
+	"exports": {
+		".": {
+			"import": "./dist/index.js",
+			"types": "./dist/index.d.ts"
+		}
+	},
 	"scripts": {
-		"test": "echo \"Error: no test specified\" && exit 1"
+		"build": "tsc",
+		"dev": "tsc --watch",
+		"prepare": "npm run build"
 	},
 	"repository": {
 		"type": "git",
-		"url": "git+https://github.com/zijipia/Zibot_Package.git"
+		"url": "git+https://github.com/ZiProject/tts.git"
 	},
 	"keywords": [
-		"@zibot/zihooks",
-		"zihooks"
+		"tts",
+		"text-to-speech",
+		"google-tts",
+		"edge-tts",
+		"microsoft-edge",
+		"google-translate",
+		"zibot"
 	],
 	"author": "Ziji",
-	"license": "ISC",
+	"license": "MIT",
 	"bugs": {
-		"url": "https://github.com/zijipia/Zibot_Package/issues"
+		"url": "https://github.com/ZiProject/tts/issues"
 	},
 	"publishConfig": {
 		"access": "public"
 	},
-	"homepage": "https://github.com/zijipia/Zibot_Package#readme",
-	"dependencies": {}
+	"homepage": "https://github.com/ZiProject/tts#readme",
+	"dependencies": {
+		"ws": "^8.18.0"
+	},
+	"devDependencies": {
+		"@types/node": "^22.0.0",
+		"@types/ws": "^8.5.14",
+		"typescript": "^5.7.0"
+	},
+	"engines": {
+		"node": ">=18.0.0"
+	}
 }

@@ -1,0 +1,188 @@
+import WebSocket from "ws";
+import { randomBytes } from "crypto";
+import type { EdgeTTSOptions, EdgeTTSVoice } from "./types.js";
+
+// ─── Constants ────────────────────────────────────────────────────────────────
+
+const TRUSTED_TOKEN = "6A5AA1D4EAFF4E9FB37E23D68491D6F4";
+const WSS_URL = `wss://speech.platform.bing.com/consumer/speech/synthesize/readaloud/edge/v1?TrustedClientToken=${TRUSTED_TOKEN}`;
+const VOICES_URL = `https://speech.platform.bing.com/consumer/speech/synthesize/readaloud/voices/list?trustedclienttoken=${TRUSTED_TOKEN}`;
+
+const WS_HEADERS = {
+	Pragma: "no-cache",
+	"Cache-Control": "no-cache",
+	Origin: "chrome-extension://jdiccldimpdaibmpdkjnbmckianbfold",
+	"Accept-Encoding": "gzip, deflate, br",
+	"Accept-Language": "en-US,en;q=0.9",
+	"User-Agent":
+		"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
+		"(KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36 Edg/130.0.0.0",
+};
+
+// ─── Helpers ──────────────────────────────────────────────────────────────────
+
+function uuid(): string {
+	return randomBytes(16).toString("hex");
+}
+
+function timestamp(): string {
+	return new Date().toISOString();
+}
+
+/** Escape special XML characters in TTS text */
+function escapeXml(text: string): string {
+	return text.replace(/[&<>"']/g, (ch) => {
+		switch (ch) {
+			case "&":
+				return "&amp;";
+			case "<":
+				return "&lt;";
+			case ">":
+				return "&gt;";
+			case '"':
+				return "&quot;";
+			case "'":
+				return "&apos;";
+			default:
+				return ch;
+		}
+	});
+}
+
+function buildSSML(text: string, voice: string, rate: string, pitch: string, volume: string): string {
+	return (
+		`<speak version='1.0' xmlns='http://www.w3.org/2001/10/synthesis' xml:lang='en-US'>` +
+		`<voice name='${voice}'>` +
+		`<prosody pitch='${pitch}' rate='${rate}' volume='${volume}'>` +
+		escapeXml(text) +
+		`</prosody></voice></speak>`
+	);
+}
+
+/**
+ * Edge TTS binary frame layout:
+ *   Bytes  0–1  : header length (big-endian uint16)
+ *   Bytes  2–N  : UTF-8 header text
+ *   Bytes N+1…  : raw audio payload
+ */
+function extractAudio(frame: Buffer): Buffer | null {
+	if (frame.length < 2) return null;
+	const headerLen = frame.readUInt16BE(0);
+	const header = frame.slice(2, 2 + headerLen).toString("utf8");
+	if (!header.includes("Path:audio")) return null;
+	return frame.slice(2 + headerLen);
+}
+
+// ─── Public API ───────────────────────────────────────────────────────────────
+
+/**
+ * Fetch the full list of available Edge TTS voices.
+ *
+ * @example
+ * ```ts
+ * const voices = await getEdgeTTSVoices();
+ * const japanese = voices.filter(v => v.Locale.startsWith("ja-"));
+ * ```
+ */
+export async function getEdgeTTSVoices(): Promise<EdgeTTSVoice[]> {
+	const res = await fetch(VOICES_URL, { headers: { "User-Agent": WS_HEADERS["User-Agent"] } });
+	if (!res.ok) throw new Error(`Failed to fetch Edge TTS voice list: ${res.status} ${res.statusText}`);
+	return (await res.json()) as EdgeTTSVoice[];
+}
+
+/**
+ * Synthesise `text` with Microsoft Edge TTS and return a raw audio `Buffer`.
+ *
+ * The buffer contains the audio in the requested `outputFormat` (default MP3).
+ * You can write it to a file, pipe it to a stream, or serve it via HTTP.
+ *
+ * @param text    - The text to synthesise (must be non-empty)
+ * @param options - Voice, prosody and output-format options
+ *
+ * @example
+ * ```ts
+ * import { writeFileSync } from "fs";
+ *
+ * const audio = await getEdgeTTS("こんにちは！", { voice: "ja-JP-NanamiNeural" });
+ * writeFileSync("output.mp3", audio);
+ * ```
+ */
+export function getEdgeTTS(
+	text: string,
+	{
+		voice = "en-US-AriaNeural",
+		rate = "+0%",
+		pitch = "+0Hz",
+		volume = "+0%",
+		outputFormat = "audio-24khz-48kbitrate-mono-mp3",
+	}: EdgeTTSOptions = {},
+): Promise<Buffer> {
+	if (!text?.trim()) throw new Error("Text cannot be empty");
+
+	return new Promise((resolve, reject) => {
+		const connectionId = uuid();
+		const requestId = uuid();
+		const url = `${WSS_URL}&ConnectionId=${connectionId}`;
+
+		const ws = new WebSocket(url, { headers: WS_HEADERS });
+		const chunks: Buffer[] = [];
+
+		ws.on("open", () => {
+			// 1️⃣  Speech config (sets output format)
+			ws.send(
+				`X-Timestamp:${timestamp()}\r\n` +
+					`Content-Type:application/json; charset=utf-8\r\n` +
+					`Path:speech.config\r\n\r\n` +
+					JSON.stringify({
+						context: {
+							synthesis: {
+								audio: {
+									metadataoptions: { sentenceBoundaryEnabled: false, wordBoundaryEnabled: false },
+									outputFormat,
+								},
+							},
+						},
+					}),
+			);
+
+			// 2️⃣  SSML synthesis request
+			const ssml = buildSSML(text, voice, rate, pitch, volume);
+			ws.send(
+				`X-RequestId:${requestId}\r\n` +
+					`Content-Type:application/ssml+xml\r\n` +
+					`X-Timestamp:${timestamp()}\r\n` +
+					`Path:ssml\r\n\r\n` +
+					ssml,
+			);
+		});
+
+		ws.on("message", (data: WebSocket.RawData, isBinary: boolean) => {
+			if (isBinary) {
+				// Binary frame → may contain audio payload
+				const frame = Buffer.isBuffer(data) ? data : Buffer.from(data as ArrayBuffer);
+				const audio = extractAudio(frame);
+				if (audio?.length) chunks.push(audio);
+			} else {
+				// Text frame → watch for turn.end signal
+				const msg = data.toString("utf8");
+				if (msg.includes("Path:turn.end")) {
+					ws.close(1000);
+					resolve(Buffer.concat(chunks));
+				}
+			}
+		});
+
+		ws.on("error", (err) => {
+			reject(new Error(`Edge TTS WebSocket error: ${err.message}`));
+		});
+
+		ws.on("close", (code) => {
+			// Resolve defensively if audio arrived but turn.end was missed
+			if (chunks.length > 0) {
+				resolve(Buffer.concat(chunks));
+			} else if (code !== 1000) {
+				reject(new Error(`Edge TTS WebSocket closed unexpectedly (code ${code})`));
+			}
+		});
+	});
+}
