@@ -1,23 +1,48 @@
 import WebSocket from "ws";
-import { randomBytes } from "crypto";
+import { randomBytes, createHash } from "crypto";
 import type { EdgeTTSOptions, EdgeTTSVoice } from "./types.js";
 
 // ─── Constants ────────────────────────────────────────────────────────────────
 
 const TRUSTED_TOKEN = "6A5AA1D4EAFF4E9FB37E23D68491D6F4";
+const SEC_MS_GEC_VERSION = "1-130550888096877090";
+
 const WSS_URL = `wss://speech.platform.bing.com/consumer/speech/synthesize/readaloud/edge/v1?TrustedClientToken=${TRUSTED_TOKEN}`;
 const VOICES_URL = `https://speech.platform.bing.com/consumer/speech/synthesize/readaloud/voices/list?trustedclienttoken=${TRUSTED_TOKEN}`;
 
-const WS_HEADERS = {
-	Pragma: "no-cache",
-	"Cache-Control": "no-cache",
-	Origin: "chrome-extension://jdiccldimpdaibmpdkjnbmckianbfold",
-	"Accept-Encoding": "gzip, deflate, br",
-	"Accept-Language": "en-US,en;q=0.9",
-	"User-Agent":
-		"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
-		"(KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36 Edg/130.0.0.0",
-};
+const USER_AGENT =
+	"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
+	"(KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36 Edg/130.0.0.0";
+
+// ─── sec-ms-gec token ─────────────────────────────────────────────────────────
+//
+// Microsoft added this header as an anti-abuse measure.
+// Algorithm:
+//   1. Get current time as Windows FILETIME (100-ns ticks since 1601-01-01)
+//   2. Round DOWN to the nearest 5-minute boundary (3,000,000,000 ticks)
+//   3. SHA-256( "<ticks><TRUSTED_TOKEN>" ) → uppercase hex
+
+const WIN_EPOCH_OFFSET_MS = 11644473600000n; // ms between 1601-01-01 and 1970-01-01
+const GEC_INTERVAL = 3_000_000_000n; // 5 minutes in 100-ns ticks
+
+function getSecMsGec(): string {
+	const msNow = BigInt(Date.now());
+	const ticks = (msNow + WIN_EPOCH_OFFSET_MS) * 10_000n; // ms → 100-ns ticks
+	const rounded = (ticks / GEC_INTERVAL) * GEC_INTERVAL;
+	return createHash("sha256").update(`${rounded}${TRUSTED_TOKEN}`).digest("hex").toUpperCase();
+}
+
+function buildWsHeaders(): Record<string, string> {
+	return {
+		Pragma: "no-cache",
+		"Cache-Control": "no-cache",
+		Origin: "chrome-extension://jdiccldimpdaibmpdkjnbmckianbfold",
+		"Accept-Encoding": "gzip, deflate, br",
+		"Accept-Language": "en-US,en;q=0.9",
+		"User-Agent": USER_AGENT,
+		"Sec-WebSocket-Version": "13",
+	};
+}
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
@@ -85,7 +110,7 @@ function extractAudio(frame: Buffer): Buffer | null {
  * ```
  */
 export async function getEdgeTTSVoices(): Promise<EdgeTTSVoice[]> {
-	const res = await fetch(VOICES_URL, { headers: { "User-Agent": WS_HEADERS["User-Agent"] } });
+	const res = await fetch(VOICES_URL, { headers: { "User-Agent": USER_AGENT } });
 	if (!res.ok) throw new Error(`Failed to fetch Edge TTS voice list: ${res.status} ${res.statusText}`);
 	return (await res.json()) as EdgeTTSVoice[];
 }
@@ -122,9 +147,13 @@ export function getEdgeTTS(
 	return new Promise((resolve, reject) => {
 		const connectionId = uuid();
 		const requestId = uuid();
-		const url = `${WSS_URL}&ConnectionId=${connectionId}`;
+		const url =
+			`${WSS_URL}` +
+			`&Sec-MS-GEC=${getSecMsGec()}` +
+			`&Sec-MS-GEC-Version=${SEC_MS_GEC_VERSION}` +
+			`&ConnectionId=${connectionId}`;
 
-		const ws = new WebSocket(url, { headers: WS_HEADERS });
+		const ws = new WebSocket(url, { headers: buildWsHeaders() });
 		const chunks: Buffer[] = [];
 
 		ws.on("open", () => {
